@@ -13,7 +13,7 @@
 
 using namespace esphome;
 
-// 全局变量定义，供其他模块使用
+// Define the global variable used by other modules.
 remote_transmitter::RemoteTransmitterComponent *remote_transmitter_id;
 
 static esp32::ESP32InternalGPIOPin *s_ir_tx_pin;

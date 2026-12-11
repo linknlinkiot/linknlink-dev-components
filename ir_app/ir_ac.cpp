@@ -48,7 +48,7 @@ static void on_ac_learn_timer_tick(TimerHandle_t xTimer) {
         auto it = s_ac_status_sensors.find(s_ac_active_id);
         if (it != s_ac_status_sensors.end() && it->second != nullptr) {
             char msg[64];
-            snprintf(msg, sizeof(msg), "正在学码: %s (%" PRIu32 "s)...",
+            snprintf(msg, sizeof(msg), "Learning: %s (%" PRIu32 "s remaining)",
                      s_ac_learn_key_name.c_str(), s_ac_learn_remain_s);
             it->second->publish_state(msg);
         }
@@ -60,7 +60,7 @@ static void on_ac_learn_timer_tick(TimerHandle_t xTimer) {
         irda_learn_set(false);
         auto it = s_ac_status_sensors.find(s_ac_active_id);
         if (it != s_ac_status_sensors.end() && it->second != nullptr) {
-            it->second->publish_state("学习超时 (未收到有效信号)");
+            it->second->publish_state("Learning timed out (no valid signal received)");
         }
         ESP_LOGW(TAG, "AC %s IR learning timed out", s_ac_active_id.c_str());
     }
@@ -140,10 +140,10 @@ static void ir_ac_entity_unregister(const char *ir_ac_id)
         esphome::AppHelper::unregister_button(obj);
     }
 
-    // 根据 ir_ac_id (objectId) 遍历 g_ir_ac_handlers，调用对应的 unregisterHandler
+    // Walk g_ir_ac_handlers by ir_ac_id (objectId) and call the matching unregisterHandler.
     for (const auto& pair : g_ir_ac_handlers) {
         if (strcmp(pair.second.objectId, ir_ac_id) == 0) {
-            // 找到对应的 AC 类型，调用 unregisterHandler
+            // Find the matching AC type and call unregisterHandler.
             pair.second.unregisterHandler();
             ESP_LOGI(TAG, "Unregistered AC: %s", ir_ac_id);
             break;
@@ -159,17 +159,17 @@ static void ir_ac_entity_unregister(const char *ir_ac_id)
         }
     });
 
-    // 1秒后删除KV Flash中存储的AC信息
+    // Delete the AC data stored in KV Flash after one second.
     std::string del_timeout_id = std::string(ir_ac_id) + "_del";
     std::string ac_id_str = std::string(ir_ac_id);
     esphome::App.scheduler.set_timeout(nullptr, del_timeout_id.c_str(), 1000, [ac_id_str]() 
     {
-        // 计算KV key
+        // Compute the KV key.
         uint32_t kv_key = fnv1_hash(ac_id_str.c_str());
         char key_str[16];
         snprintf(key_str, sizeof(key_str), "%lu", kv_key);
         
-        // 删除KV Flash中的AC状态数据
+        // Delete the AC state data from KV Flash.
         const char *ns_name = BOARD_KV_IR_AC_INFO_NAMESPACE;
         if (board_kv_delete(ns_name, key_str)) {
             ESP_LOGI(TAG, "Deleted AC info from KV Flash: %s", ac_id_str.c_str());
@@ -399,7 +399,7 @@ extern "C" void ir_ac_entities_register(void)
     }
 }
 
-// 定义一个派生类来暴露保护成员
+// Define a derived class to expose protected members.
 class MyRemoteReceiver : public remote_base::RemoteReceiverBase {
  public:
     void parse_custom_data(const int *irSrc, int size) {
@@ -416,7 +416,7 @@ class MyRemoteReceiver : public remote_base::RemoteReceiverBase {
 extern "C" void ir_proto_parse(const int *irSrc, int size) {
     if (remote_receiver_id == nullptr) return;
     
-    // 强制类型转换并调用
+    // Cast to the derived class and call the parser.
     static_cast<MyRemoteReceiver*>(remote_receiver_id)->parse_custom_data(irSrc, size);
     
     ESP_LOGW(TAG, "IrProtocolParse finish");
@@ -450,7 +450,7 @@ protected:
         if (!s_ac_active_id.empty() && s_ac_active_id != ir_ac_id_) {
             auto it = s_ac_status_sensors.find(s_ac_active_id);
             if (it != s_ac_status_sensors.end() && it->second != nullptr) {
-                it->second->publish_state("空闲");
+                it->second->publish_state("Idle");
             }
         }
 
@@ -465,7 +465,7 @@ protected:
         auto it = s_ac_status_sensors.find(ir_ac_id_);
         if (it != s_ac_status_sensors.end() && it->second != nullptr) {
             char msg[64];
-            snprintf(msg, sizeof(msg), "正在学码: %s (30s)...", value.c_str());
+            snprintf(msg, sizeof(msg), "Learning: %s (30s remaining)", value.c_str());
             it->second->publish_state(msg);
         }
 
@@ -707,7 +707,7 @@ void IrAcLearnEntitiesRegister(const char *ir_ac_id, esphome::Device *device)
     if (device) esphome::EntityHelper::set_device(status_sensor, device);
     esphome::App.register_text_sensor(status_sensor);
     esphome::EntityHelper::setup_callbacks(status_sensor);
-    status_sensor->publish_state("空闲");
+    status_sensor->publish_state("Idle");
     s_ac_status_sensors[str_ac_id] = status_sensor;
     ESP_LOGI(TAG, "Registered IR status sensor entity: %s", status_uid.c_str());
 
@@ -752,7 +752,7 @@ extern "C" void ir_ac_notify_learned(const char* full_name, uint32_t frequency_h
             std::string short_name = name.substr(prefix.length());
             float freq_khz = (frequency_hz > 0 ? frequency_hz : 38000U) / 1000.0f;
             char msg[128];
-            snprintf(msg, sizeof(msg), "学习成功: %s (%u 脉冲, %.1f kHz)",
+            snprintf(msg, sizeof(msg), "Learned: %s (%u pulses, %.1f kHz)",
                      short_name.c_str(), (unsigned) count, freq_khz);
             if (pair.second != nullptr) {
                 pair.second->publish_state(msg);
@@ -772,7 +772,7 @@ extern "C" void ir_ac_notify_timeout(void) {
         s_ac_learn_remain_s = 0;
         auto it = s_ac_status_sensors.find(s_ac_active_id);
         if (it != s_ac_status_sensors.end() && it->second != nullptr) {
-            it->second->publish_state("学习超时 (未收到有效信号)");
+            it->second->publish_state("Learning timed out (no valid signal received)");
         }
     }
 }
@@ -785,7 +785,7 @@ extern "C" void ir_ac_notify_cancel(void) {
         s_ac_learn_remain_s = 0;
         auto it = s_ac_status_sensors.find(s_ac_active_id);
         if (it != s_ac_status_sensors.end() && it->second != nullptr) {
-            it->second->publish_state("空闲");
+            it->second->publish_state("Idle");
         }
     }
 }

@@ -41,7 +41,7 @@ static void on_ir_learn_timer_tick(TimerHandle_t xTimer) {
     s_ir_learn_remain_s--;
     if (s_ir_status_sensor != nullptr) {
       char msg[64];
-      snprintf(msg, sizeof(msg), "正在学码: %s (%" PRIu32 "s)...",
+      snprintf(msg, sizeof(msg), "Learning: %s (%" PRIu32 "s remaining)",
                s_ir_learn_key_name.c_str(), s_ir_learn_remain_s);
       s_ir_status_sensor->publish_state(msg);
     }
@@ -52,7 +52,7 @@ static void on_ir_learn_timer_tick(TimerHandle_t xTimer) {
     }
     irda_learn_set(false);
     if (s_ir_status_sensor != nullptr) {
-      s_ir_status_sensor->publish_state("学习超时 (未收到有效信号)");
+      s_ir_status_sensor->publish_state("Learning timed out (no valid signal received)");
     }
     ESP_LOGW(TAG, "IR learning timed out");
   }
@@ -227,7 +227,7 @@ class IrGeneralLearnText : public text::Text {
 
     if (s_ir_status_sensor != nullptr) {
       char msg[64];
-      snprintf(msg, sizeof(msg), "正在学码: %s (30s)...", value.c_str());
+      snprintf(msg, sizeof(msg), "Learning: %s (30s remaining)", value.c_str());
       s_ir_status_sensor->publish_state(msg);
     }
 
@@ -299,7 +299,7 @@ extern "C" void ir_general_notify_learned(const char *learned_name, uint32_t fre
   if (s_ir_status_sensor != nullptr) {
     char msg[128];
     float freq_khz = (frequency_hz > 0 ? frequency_hz : 38000U) / 1000.0f;
-    snprintf(msg, sizeof(msg), "学习成功: %s (%u 脉冲, %.1f kHz)",
+    snprintf(msg, sizeof(msg), "Learned: %s (%u pulses, %.1f kHz)",
              short_name.c_str(), (unsigned) count, freq_khz);
     s_ir_status_sensor->publish_state(msg);
   }
@@ -322,7 +322,7 @@ extern "C" void ir_general_notify_timeout(void) {
   if (s_ir_learn_remain_s > 0) {
     s_ir_learn_remain_s = 0;
     if (s_ir_status_sensor != nullptr) {
-      s_ir_status_sensor->publish_state("学习超时 (未收到有效信号)");
+      s_ir_status_sensor->publish_state("Learning timed out (no valid signal received)");
     }
   }
 }
@@ -334,7 +334,7 @@ extern "C" void ir_general_notify_cancel(void) {
   if (s_ir_learn_remain_s > 0) {
     s_ir_learn_remain_s = 0;
     if (s_ir_status_sensor != nullptr) {
-      s_ir_status_sensor->publish_state("空闲");
+      s_ir_status_sensor->publish_state("Idle");
     }
   }
 }
@@ -372,7 +372,7 @@ extern "C" void ir_general_entities_register(void) {
   EntityHelper::set_device(s_ir_status_sensor, s_ir_device);
   App.register_text_sensor(s_ir_status_sensor);
   EntityHelper::setup_callbacks(s_ir_status_sensor);
-  s_ir_status_sensor->publish_state("空闲");
+  s_ir_status_sensor->publish_state("Idle");
 
   // 5. Delete Learned Key Select
   s_ir_delete_select = new IrGeneralDeleteSelect();

@@ -72,9 +72,6 @@ static std::string render_mqtt_page()
     h += ".dot{width:10px;height:10px;border-radius:50%;display:inline-block;transition:all .2s;}";
     h += ".dot-ok{background:#16a34a;box-shadow:0 0 0 3px rgba(22,163,74,0.25);}";
     h += ".dot-err{background:#dc2626;box-shadow:0 0 0 3px rgba(220,38,38,0.25);}";
-    h += ".lang-group{display:inline-flex;border:1px solid var(--border);border-radius:6px;overflow:hidden;background:#fff;}";
-    h += ".lang-btn{border:none;background:transparent;padding:4px 10px;font-size:12px;font-weight:600;cursor:pointer;color:var(--muted);transition:all .15s;}";
-    h += ".lang-btn.active{background:var(--p);color:#fff;}";
     h += ".section-title{font-size:14px;font-weight:700;color:var(--p);text-transform:uppercase;letter-spacing:0.5px;margin:20px 0 10px 0;border-bottom:1px solid var(--border);padding-bottom:4px;}";
     h += ".field{margin-bottom:14px;}";
     h += "label{display:block;font-size:13px;font-weight:600;margin-bottom:4px;}";
@@ -99,17 +96,14 @@ static std::string render_mqtt_page()
     h += "</style></head><body>";
     h += "<div class=\"card\">";
 
-    /* Status Bar and Language Switcher */
+    /* Status Bar */
     h += "<div class=\"top-bar\">";
     h += "<div class=\"status-wrap\">";
     h += "<span id=\"dot\" class=\"dot " + std::string(online ? "dot-ok" : "dot-err") + "\"></span>";
     h += "<span id=\"status_label\">MQTT Status:</span>";
     h += "<span id=\"status_badge\" class=\"badge " + std::string(online ? "badge-ok" : "badge-err") + "\">" + (online ? "Connected" : "Disconnected") + "</span>";
     h += "</div>";
-    h += "<div class=\"lang-group\">";
-    h += "<button type=\"button\" id=\"btn_en\" class=\"lang-btn active\" onclick=\"setLang('en')\">EN</button>";
-    h += "<button type=\"button\" id=\"btn_zh\" class=\"lang-btn\" onclick=\"setLang('zh')\">中文</button>";
-    h += "</div></div>";
+    h += "</div>";
 
     /* Header */
     h += "<h2><svg width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z\"/></svg> <span id=\"title_text\">MQTT &amp; TLS Configuration</span></h2>";
@@ -172,7 +166,6 @@ static std::string render_mqtt_page()
     h += "var hasCaCert=" + std::string(has_ca ? "1" : "0") + ";";
     h += "var caCertLen=" + std::to_string(ca_len) + ";";
     h += "var hasPassword=" + std::string(has_pass ? "1" : "0") + ";";
-    h += "var currentLang='en';";
     h += "var I18N={"
          "en:{"
          "page_title:'MQTT & TLS Configuration',"
@@ -209,47 +202,10 @@ static std::string render_mqtt_page()
          "clear_ca:'Clear stored custom certificate',"
          "btn_submit:'Save Settings & Reconnect MQTT',"
          "btn_back:'Back to Dashboard'"
-         "},"
-         "zh:{"
-         "page_title:'MQTT & TLS 安全配置',"
-         "card_title:'MQTT & TLS 安全配置',"
-         "sub_title:'配置 Home Assistant / 外部 Broker 的网络连接及安全证书',"
-         "status_label:'MQTT 连接状态:',"
-         "connected:'已连接',"
-         "disconnected:'未连接',"
-         "sec1:'1. 基础连接参数',"
-         "broker_label:'Broker 域名或 IP',"
-         "broker_ph:'例如: 192.168.1.100 或 broker.emqx.io',"
-         "port_label:'端口',"
-         "user_label:'用户名 (可选)',"
-         "pass_label:'密码 (可选)',"
-         "pass_hint_saved:'已保存现有密码，留空则保持原密码不变。',"
-         "pass_hint_none:'未配置密码。',"
-         "pass_ph_saved:'•••••••• (保持原密码)',"
-         "pass_ph_none:'输入密码',"
-         "clear_pass:'清除已保存的密码',"
-         "sec2:'2. TLS / SSL 加密与证书',"
-         "use_tls_label:'启用 TLS 加密传输 (MQTTS)',"
-         "policy_title:'服务器证书校验策略:',"
-         "mode0_t:'跳过证书校验 (Insecure)',"
-         "mode0_h:' - 推荐内网自签名 Broker / IP直连',"
-         "mode1_t:'系统内置权威根证书包',"
-         "mode1_h:' - 推荐公网云平台 (EMQX/AWS/Let\\'s Encrypt)',"
-         "mode2_t:'使用自定义 CA 证书',"
-         "mode2_h:' - 企业私有自签 CA',"
-         "ca_status_label:'当前自定义 CA 状态: ',"
-         "ca_installed:'已安装',"
-         "ca_not_installed:'未安装',"
-         "bytes:'字节',"
-         "file_hint:'点击选择电脑或手机上的 .crt/.pem 证书文件，自动读取填入下方',"
-         "clear_ca:'清除已存储的自定义证书',"
-         "btn_submit:'保存设置并重连 MQTT',"
-         "btn_back:'返回主仪表盘'"
-         "}"
-         "};";
+         "}};";
 
     h += "function updateStatusDisplay(){"
-         "var t=I18N[currentLang]||I18N.en;"
+         "var t=I18N.en;"
          "var b=document.getElementById('status_badge');"
          "var d=document.getElementById('dot');"
          "if(currentOnline){"
@@ -261,9 +217,8 @@ static std::string render_mqtt_page()
          "}"
          "}";
 
-    h += "function applyLang(lang){"
-         "currentLang=lang;"
-         "var t=I18N[lang]||I18N.en;"
+    h += "function applyEnglish(){"
+         "var t=I18N.en;"
          "document.title=t.page_title;"
          "var st=function(id,val){var el=document.getElementById(id);if(el)el.textContent=val;};"
          "st('title_text',t.card_title);"
@@ -297,14 +252,7 @@ static std::string render_mqtt_page()
          "if(hasCaCert){cb.textContent=t.ca_installed+' ('+caCertLen+' '+t.bytes+')';}"
          "else{cb.textContent=t.ca_not_installed;}"
          "}"
-         "var be=document.getElementById('btn_en');var bz=document.getElementById('btn_zh');"
-         "if(be&&bz){be.className=(lang==='en')?'lang-btn active':'lang-btn';bz.className=(lang==='zh')?'lang-btn active':'lang-btn';}"
          "updateStatusDisplay();"
-         "}";
-
-    h += "function setLang(lang){"
-         "try{localStorage.setItem('mqtt_lang',lang);}catch(e){}"
-         "applyLang(lang);"
          "}";
 
     h += "function pollStatus(){"
@@ -319,8 +267,7 @@ static std::string render_mqtt_page()
     h += "function onCertFile(i){if(i.files&&i.files[0]){var r=new FileReader();r.onload=function(e){document.getElementById('ca_cert').value=e.target.result;var m=document.getElementById('mode_custom');if(m)m.checked=true;};r.readAsText(i.files[0]);}}";
     h += "function onTlsToggle(cb){var p=document.getElementById('port');var sec=document.getElementById('tls_section');if(cb.checked){if(p.value==='1883')p.value='8883';sec.style.display='block';}else{if(p.value==='8883')p.value='1883';sec.style.display='none';}}";
 
-    h += "try{var sl=localStorage.getItem('mqtt_lang');if(sl==='zh'||sl==='en'){currentLang=sl;}}catch(e){}"
-         "applyLang(currentLang);"
+    h += "applyEnglish();"
          "setInterval(pollStatus,3000);";
 
     h += "</script></body></html>";
@@ -333,7 +280,7 @@ static std::string render_saved_page()
     return "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"UTF-8\">"
            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
            "<meta http-equiv=\"refresh\" content=\"2;url=/mqtt\">"
-           "<title>Settings Saved / 设置已保存</title>"
+           "<title>Settings Saved</title>"
            "<style>"
            "body{font-family:-apple-system,sans-serif;background:#f1f5f9;display:flex;justify-content:center;align-items:center;height:100vh;margin:0;}"
            ".card{background:#fff;border-radius:12px;padding:32px;box-shadow:0 4px 6px rgba(0,0,0,0.1);text-align:center;max-width:440px;width:90%;}"
@@ -344,9 +291,8 @@ static std::string render_saved_page()
            "<div class=\"card\">"
            "<h3>&#10004; Settings Saved</h3>"
            "<p>MQTT client disconnected and is reconnecting with the new configuration...<br>"
-           "<span style=\"color:#64748b;font-size:13px;\">MQTT 客户端已断开并正在使用新配置重新连接...</span><br>"
-           "<span style=\"font-size:12px;color:#94a3b8;\">Auto returning in 2 seconds / 2 秒后自动返回</span></p>"
-           "<a href=\"/mqtt\">Return Now / 立即返回</a>"
+           "<span style=\"font-size:12px;color:#94a3b8;\">Returning automatically in 2 seconds</span></p>"
+           "<a href=\"/mqtt\">Return Now</a>"
            "</div></body></html>";
 }
 
