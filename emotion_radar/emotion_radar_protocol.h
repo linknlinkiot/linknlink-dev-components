@@ -6,6 +6,7 @@
 namespace emotion_radar_proto {
 
 constexpr uint16_t kPointCloudFrame = 0x0A08;
+constexpr uint16_t kRangeFftFrame = 0x0E02;
 constexpr uint16_t kSetOutputIntervalFrame = 0x0207;
 
 // The Andar protocol places the 16-bit header fields on the wire in big-endian

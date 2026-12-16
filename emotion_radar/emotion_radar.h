@@ -26,6 +26,8 @@
 extern "C" {
 #endif
 
+#define EMOTION_RADAR_MAX_TARGETS 8
+
 typedef struct {
     bool occupied;
     uint8_t target_count;
@@ -33,11 +35,10 @@ typedef struct {
     uint8_t area_target_count[4];
     // Coordinates of the targets that survived the same working-volume
     // filter used by the original radar implementation.  The arrays are
-    // intentionally fixed-size because the Andar protocol reports at most
-    // four targets per frame.
-    float target_x[4];
-    float target_y[4];
-    float target_z[4];
+    // fixed-size for up to EMOTION_RADAR_MAX_TARGETS (8) targets per frame.
+    float target_x[EMOTION_RADAR_MAX_TARGETS];
+    float target_y[EMOTION_RADAR_MAX_TARGETS];
+    float target_z[EMOTION_RADAR_MAX_TARGETS];
 } emotion_radar_state_t;
 
 /** Version reported by the Andar radar (project, major, minor, patch). */
@@ -116,6 +117,41 @@ typedef void (*emotion_radar_point_cloud_cb_t)(const emotion_radar_point_t *poin
  */
 esp_err_t emotion_radar_register_point_cloud_callback(emotion_radar_point_cloud_cb_t cb,
                                                       void *user_ctx);
+
+#define EMOTION_RADAR_MAX_POINTS 128
+#define EMOTION_RADAR_RANGE_FFT_BINS 64
+
+typedef struct {
+    float x;
+    float y;
+    float z;
+    int32_t cluster_id;
+    float velocity;
+} emotion_radar_cloud_point_t;
+
+typedef struct {
+    float x;
+    float y;
+    float z;
+    int32_t track_id;
+    float velocity;
+} emotion_radar_raw_target_t;
+
+typedef struct {
+    uint32_t seq;
+    int64_t timestamp_ms;
+    uint16_t point_count;
+    uint8_t raw_target_count;
+    uint8_t fft_bin_count;
+    emotion_radar_raw_target_t raw_targets[EMOTION_RADAR_MAX_TARGETS];
+    emotion_radar_cloud_point_t points[EMOTION_RADAR_MAX_POINTS];
+    float fft_mag_db[EMOTION_RADAR_RANGE_FFT_BINS];
+} emotion_radar_live_frame_t;
+
+typedef void (*emotion_radar_frame_cb_t)(void *user_ctx);
+
+esp_err_t emotion_radar_get_live_frame(emotion_radar_live_frame_t *out);
+esp_err_t emotion_radar_register_frame_callback(emotion_radar_frame_cb_t cb, void *user_ctx);
 
 #ifdef __cplusplus
 }

@@ -10,6 +10,7 @@
 #include <driver/uart.h>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
 #include <freertos/semphr.h>
@@ -23,6 +24,8 @@
 #include "psram_ringbuf.h"
 namespace {
 using emotion_radar_proto::checksum;
+using emotion_radar_proto::kPointCloudFrame;
+using emotion_radar_proto::kRangeFftFrame;
 using emotion_radar_proto::kSetOutputIntervalFrame;
 using emotion_radar_proto::read_be16;
 using emotion_radar_proto::wire_header_t;
@@ -45,9 +48,9 @@ constexpr uint16_t kSetAreaFrame = 0x0202;
 constexpr uint16_t kSetZRangeFrame = 0x0204;
 constexpr uint16_t kFirmwareUpgradeFrame = 0x3000;
 constexpr uint16_t kFirmwareVersionFrame = 0xFFFF;
-constexpr size_t kDriverRxBufferSize = 256;
+constexpr size_t kDriverRxBufferSize = 4096;
 constexpr size_t kRxRingSize = 4096;
-constexpr size_t kFrameBufferSize = 1024;
+constexpr size_t kFrameBufferSize = 4096;
 constexpr size_t kXmodemBlockSize = 128;
 constexpr uint8_t kXmodemSoh = 0x01;
 constexpr uint8_t kXmodemEot = 0x04;
@@ -58,6 +61,13 @@ constexpr uint8_t kXmodemCtrlZ = 0x1A;
 constexpr unsigned kXmodemMaxRetransmissions = 25;
 constexpr EventBits_t kVersionReceivedBit = BIT0;
 constexpr EventBits_t kReaderPausedBit = BIT1;
+constexpr EventBits_t kBootloaderSyncBit = BIT2;
+constexpr EventBits_t kAppFrameReceivedBit = BIT3;
+constexpr uint32_t kSilentBootloaderWaitMs = 15000;
+constexpr uint32_t kFreshBootloaderSyncWindowMs = 1500;
+constexpr uint32_t kAppProbeWaitMs = 2500;
+constexpr int kBootloaderBaud = 115200;
+constexpr int kAppBaud = CONFIG_EMOTION_RADAR_BAUD;
 constexpr uint32_t kVersionRecordMagic = 0x52564452; // "RDVR"
 constexpr uint32_t kUpgradeJournalMagic = 0x52445746; // "FWDR"
 constexpr uint8_t kMaxPersistentUpgradeAttempts = 3;
@@ -101,8 +111,28 @@ struct __attribute__((packed)) target_legacy_t {
     int32_t cluster_id;
 };
 
+struct __attribute__((packed)) target_v5_t {
+    float x;
+    float y;
+    float z;
+    int32_t track_id;
+    float aux0;
+    float aux1;  // velocity
+};
+
+struct __attribute__((packed)) point_v5_t {
+    float x;
+    float y;
+    float z;
+    int32_t cluster_id;
+    float aux0;
+    float velocity;
+};
+
 static_assert(sizeof(target_t) == 16, "current Andar 0x0A04 target is xyz + dop_idx");
+static_assert(sizeof(point_v5_t) == 24, "project-5 0x0A08 point is 24 bytes");
 static_assert(sizeof(target_legacy_t) == 20, "legacy Andar 0x0A04 target also carried cluster_id");
+static_assert(sizeof(target_v5_t) == 24, "project-5 0x0A04 target is 24 bytes");
 
 struct __attribute__((packed)) presence_frame_t {
     int32_t area[4];
@@ -141,14 +171,30 @@ TaskHandle_t s_task = nullptr;
 uint8_t *s_frame_buffer = nullptr;
 psram_ringbuf_t *s_rx_ring = nullptr;
 emotion_radar_state_t s_state = {};
+emotion_radar_live_frame_t *s_live_frame = nullptr;
+emotion_radar_cloud_point_t *s_parsed_points = nullptr;
+portMUX_TYPE s_live_frame_lock = portMUX_INITIALIZER_UNLOCKED;
+emotion_radar_frame_cb_t s_frame_cb = nullptr;
+void *s_frame_cb_ctx = nullptr;
+int64_t s_last_target_frame_ms = 0;
+bool s_uart_pc_logged = false;
+bool s_uart_fft_logged = false;
+float s_fft_scratch[EMOTION_RADAR_RANGE_FFT_BINS] = {};
 emotion_radar_config_t s_config = {};
 emotion_radar_version_t s_version = {};
 bool s_received_valid_frame = false;
 bool s_pir_detected = false;
 bool s_upgrade_in_progress = false;
 bool s_bootloader_waiting = false;
+bool s_silent_bootloader_probe = false;
+constexpr size_t kSilentRxSampleMax = 32;
+uint32_t s_silent_rx_bytes = 0;
+uint8_t s_silent_rx_sample[kSilentRxSampleMax] = {};
+size_t s_silent_rx_sample_len = 0;
 uint8_t s_bootloader_c_count = 0;
 uint8_t s_bootloader_gap_count = 0;
+uint8_t s_bootloader_sync_byte = 0;
+TickType_t s_bootloader_sync_tick = 0;
 bool s_product_upgrade_skipped = false;
 bool s_version_observed = false;
 bool s_saw_app_frame = false;
@@ -165,6 +211,7 @@ SemaphoreHandle_t s_tx_mutex = nullptr;
 SemaphoreHandle_t s_operation_mutex = nullptr;
 EventGroupHandle_t s_version_events = nullptr;
 uint16_t s_tx_id = 0;
+int s_current_baud = CONFIG_EMOTION_RADAR_BAUD;
 
 #if CONFIG_EMOTION_RADAR_EMBEDDED_FIRMWARE
 extern const uint8_t radar_firmware_start[] asm("_binary_radar_bin_start");
@@ -252,6 +299,15 @@ emotion_radar_version_t copy_version()
     return version;
 }
 
+bool radar_supports_host_config()
+{
+    const emotion_radar_version_t current = copy_version();
+    if (current.valid) {
+        return current.project != 5;
+    }
+    return CONFIG_EMOTION_RADAR_FIRMWARE_PROJECT != 5;
+}
+
 void set_upgrade_flag(bool in_progress)
 {
     portENTER_CRITICAL(&s_version_lock);
@@ -275,8 +331,54 @@ void set_bootloader_waiting(bool waiting)
     if (!waiting) {
         s_bootloader_c_count = 0;
         s_bootloader_gap_count = 0;
+        s_bootloader_sync_byte = 0;
+        s_bootloader_sync_tick = 0;
     }
     portEXIT_CRITICAL(&s_version_lock);
+}
+
+void set_silent_bootloader_probe(bool enabled)
+{
+    portENTER_CRITICAL(&s_version_lock);
+    s_silent_bootloader_probe = enabled;
+    portEXIT_CRITICAL(&s_version_lock);
+}
+
+bool silent_bootloader_probe()
+{
+    bool enabled = false;
+    portENTER_CRITICAL(&s_version_lock);
+    enabled = s_silent_bootloader_probe;
+    portEXIT_CRITICAL(&s_version_lock);
+    return enabled;
+}
+
+void mark_bootloader_sync_byte(uint8_t byte)
+{
+    portENTER_CRITICAL(&s_version_lock);
+    s_bootloader_waiting = true;
+    s_bootloader_c_count = 3;
+    s_bootloader_gap_count = 0;
+    s_bootloader_sync_byte = byte;
+    s_bootloader_sync_tick = xTaskGetTickCount();
+    portEXIT_CRITICAL(&s_version_lock);
+    if (s_version_events != nullptr) {
+        xEventGroupSetBits(s_version_events, kBootloaderSyncBit);
+    }
+}
+
+bool take_recent_bootloader_crc_sync(uint32_t window_ms)
+{
+    bool fresh_crc = false;
+    const TickType_t now = xTaskGetTickCount();
+    portENTER_CRITICAL(&s_version_lock);
+    if (s_bootloader_sync_byte == 'C' &&
+        (now - s_bootloader_sync_tick) <= pdMS_TO_TICKS(window_ms)) {
+        s_bootloader_sync_byte = 0;
+        fresh_crc = true;
+    }
+    portEXIT_CRITICAL(&s_version_lock);
+    return fresh_crc;
 }
 
 bool note_bootloader_request_byte()
@@ -291,9 +393,14 @@ bool note_bootloader_request_byte()
     // ignored; a few intervening bytes are tolerated by the caller's window.
     if (!s_bootloader_waiting && s_bootloader_c_count >= 3) {
         s_bootloader_waiting = true;
+        s_bootloader_sync_byte = 'C';
+        s_bootloader_sync_tick = xTaskGetTickCount();
         became_waiting = true;
     }
     portEXIT_CRITICAL(&s_version_lock);
+    if (became_waiting && s_version_events != nullptr) {
+        xEventGroupSetBits(s_version_events, kBootloaderSyncBit);
+    }
     return became_waiting;
 }
 
@@ -331,7 +438,72 @@ void note_application_frame()
     s_bootloader_waiting = false;
     s_bootloader_c_count = 0;
     s_bootloader_gap_count = 0;
+    s_bootloader_sync_byte = 0;
+    s_bootloader_sync_tick = 0;
     portEXIT_CRITICAL(&s_version_lock);
+    if (s_version_events != nullptr) {
+        xEventGroupSetBits(s_version_events, kAppFrameReceivedBit);
+    }
+}
+
+void begin_silent_bootloader_probe()
+{
+    portENTER_CRITICAL(&s_version_lock);
+    s_silent_rx_bytes = 0;
+    s_silent_rx_sample_len = 0;
+    s_silent_bootloader_probe = true;
+    portEXIT_CRITICAL(&s_version_lock);
+    if (s_version_events != nullptr) {
+        xEventGroupClearBits(s_version_events, kBootloaderSyncBit | kAppFrameReceivedBit);
+    }
+}
+
+void record_silent_rx_byte(uint8_t byte)
+{
+    portENTER_CRITICAL(&s_version_lock);
+    if (s_silent_bootloader_probe) {
+        ++s_silent_rx_bytes;
+        if (s_silent_rx_sample_len < kSilentRxSampleMax) {
+            s_silent_rx_sample[s_silent_rx_sample_len++] = byte;
+        }
+    }
+    portEXIT_CRITICAL(&s_version_lock);
+}
+
+void log_silent_probe_summary(const char *stage, uint32_t timeout_ms)
+{
+    uint32_t raw_bytes = 0;
+    uint8_t sample[kSilentRxSampleMax] = {};
+    size_t sample_len = 0;
+    portENTER_CRITICAL(&s_version_lock);
+    raw_bytes = s_silent_rx_bytes;
+    sample_len = s_silent_rx_sample_len;
+    if (sample_len > 0) {
+        std::memcpy(sample, s_silent_rx_sample, sample_len);
+    }
+    portEXIT_CRITICAL(&s_version_lock);
+    ESP_LOGW(kTag, "%s timed out (%u ms): raw_rx_bytes=%" PRIu32,
+             stage, static_cast<unsigned>(timeout_ms), raw_bytes);
+    if (sample_len > 0) {
+        ESP_LOG_BUFFER_HEX_LEVEL(kTag, sample, sample_len, ESP_LOG_WARN);
+    }
+}
+
+EventBits_t finish_silent_bootloader_wait(uint32_t timeout_ms)
+{
+    if (s_version_events == nullptr) {
+        set_silent_bootloader_probe(false);
+        return 0;
+    }
+    if (bootloader_waiting()) {
+        set_silent_bootloader_probe(false);
+        return kBootloaderSyncBit;
+    }
+    const EventBits_t bits = xEventGroupWaitBits(
+        s_version_events, kBootloaderSyncBit | kAppFrameReceivedBit,
+        pdTRUE, pdFALSE, pdMS_TO_TICKS(timeout_ms));
+    set_silent_bootloader_probe(false);
+    return bits;
 }
 
 bool application_recently_active(uint32_t window_ms)
@@ -634,6 +806,21 @@ void flush_radar_rx()
     }
 }
 
+void set_radar_baud(int baud)
+{
+    const esp_err_t err = uart_set_baudrate(
+        static_cast<uart_port_t>(CONFIG_EMOTION_RADAR_UART),
+        static_cast<uint32_t>(baud));
+    if (err != ESP_OK) {
+        ESP_LOGW(kTag, "failed to set radar UART baud to %d: %s",
+                 baud, esp_err_to_name(err));
+        return;
+    }
+    flush_radar_rx();
+    s_current_baud = baud;
+    ESP_LOGI(kTag, "radar UART baud set to %d", baud);
+}
+
 bool drain_uart_to_ring(TickType_t timeout)
 {
     if (s_rx_ring == nullptr) {
@@ -684,52 +871,53 @@ esp_err_t xmodem_transmit(const uint8_t *firmware, size_t firmware_size)
     unsigned unexpected = 0;
     // Do not flush here. dna_esp32 waits for the first 'C' after 0x3000; a
     // flush can drop the bootloader poll that already landed in the ring.
-    ESP_LOGI(kTag, "waiting for radar XMODEM sync");
-    while (!synchronized) {
-        const TickType_t elapsed = xTaskGetTickCount() - start;
-        if (elapsed >= budget) {
-            break;
-        }
-        TickType_t remaining = budget - elapsed;
-        if (remaining > pdMS_TO_TICKS(2000)) {
-            remaining = pdMS_TO_TICKS(2000);
-        }
-        if (!read_uart_byte(&byte, remaining)) {
-            continue;
-        }
-        if (byte == 'C') {
-            crc_mode = true;
-            synchronized = true;
-            break;
-        }
-        if (byte == kXmodemNak) {
-            crc_mode = false;
-            synchronized = true;
-            break;
-        }
-        if (byte == kXmodemCan) {
-            uint8_t second = 0;
-            if (read_uart_byte(&second, pdMS_TO_TICKS(1000)) && second == kXmodemCan) {
-                (void)uart_write_bytes(uart, reinterpret_cast<const char *>(&kXmodemAck), 1);
-                return ESP_ERR_INVALID_STATE;
+    if (take_recent_bootloader_crc_sync(kFreshBootloaderSyncWindowMs)) {
+        crc_mode = true;
+        synchronized = true;
+        ESP_LOGI(kTag, "radar XMODEM synchronized from recent 'C' (CRC16)");
+    } else {
+        ESP_LOGI(kTag, "waiting for radar XMODEM sync");
+        while (!synchronized) {
+            const TickType_t elapsed = xTaskGetTickCount() - start;
+            if (elapsed >= budget) {
+                break;
             }
-            continue;
+            TickType_t remaining = budget - elapsed;
+            if (remaining > pdMS_TO_TICKS(2000)) {
+                remaining = pdMS_TO_TICKS(2000);
+            }
+            if (!read_uart_byte(&byte, remaining)) {
+                continue;
+            }
+            if (byte == 'C') {
+                crc_mode = true;
+                synchronized = true;
+                break;
+            }
+            if (byte == kXmodemCan) {
+                uint8_t second = 0;
+                if (read_uart_byte(&second, pdMS_TO_TICKS(1000)) && second == kXmodemCan) {
+                    (void)uart_write_bytes(uart, reinterpret_cast<const char *>(&kXmodemAck), 1);
+                    return ESP_ERR_INVALID_STATE;
+                }
+                continue;
+            }
+            ++unexpected;
+            if ((unexpected & 0x3FU) == 1U) {
+                ESP_LOGW(kTag, "radar XMODEM sync skipped 0x%02x (count=%u)",
+                         static_cast<unsigned>(byte), unexpected);
+            }
         }
-        ++unexpected;
-        if ((unexpected & 0x3FU) == 1U) {
-            ESP_LOGW(kTag, "radar XMODEM sync skipped 0x%02x (count=%u)",
-                     static_cast<unsigned>(byte), unexpected);
+        if (!synchronized) {
+            const uint8_t cancel[] = {kXmodemCan, kXmodemCan, kXmodemCan};
+            (void)uart_write_bytes(uart, reinterpret_cast<const char *>(cancel), sizeof(cancel));
+            ESP_LOGE(kTag, "radar bootloader did not send XMODEM sync after %u leftover bytes",
+                     unexpected);
+            return ESP_ERR_TIMEOUT;
         }
+        ESP_LOGI(kTag, "radar XMODEM synchronized (%s), leftover=%u",
+                 crc_mode ? "CRC16" : "checksum", unexpected);
     }
-    if (!synchronized) {
-        const uint8_t cancel[] = {kXmodemCan, kXmodemCan, kXmodemCan};
-        (void)uart_write_bytes(uart, reinterpret_cast<const char *>(cancel), sizeof(cancel));
-        ESP_LOGE(kTag, "radar bootloader did not send XMODEM sync after %u leftover bytes",
-                 unexpected);
-        return ESP_ERR_TIMEOUT;
-    }
-    ESP_LOGI(kTag, "radar XMODEM synchronized (%s), leftover=%u",
-             crc_mode ? "CRC16" : "checksum", unexpected);
 
     uint8_t packet[kXmodemBlockSize + 5] = {};
     uint8_t packet_number = 1;
@@ -965,6 +1153,12 @@ void publish_state()
     std::memcpy(event.data.radar.area_occupied, state.area_occupied, sizeof(state.area_occupied));
     std::memcpy(event.data.radar.area_target_count, state.area_target_count,
                 sizeof(state.area_target_count));
+    static_assert(sizeof(event.data.radar.target_x) == sizeof(state.target_x),
+                  "event bus radar target_x size mismatch");
+    static_assert(sizeof(event.data.radar.target_y) == sizeof(state.target_y),
+                  "event bus radar target_y size mismatch");
+    static_assert(sizeof(event.data.radar.target_z) == sizeof(state.target_z),
+                  "event bus radar target_z size mismatch");
     std::memcpy(event.data.radar.target_x, state.target_x, sizeof(state.target_x));
     std::memcpy(event.data.radar.target_y, state.target_y, sizeof(state.target_y));
     std::memcpy(event.data.radar.target_z, state.target_z, sizeof(state.target_z));
@@ -1060,6 +1254,147 @@ void copy_raw_presence(bool out[4], uint32_t *seq)
     portEXIT_CRITICAL(&s_state_lock);
 }
 
+void notify_frame_callback()
+{
+    emotion_radar_frame_cb_t cb = nullptr;
+    void *ctx = nullptr;
+    portENTER_CRITICAL(&s_live_frame_lock);
+    cb = s_frame_cb;
+    ctx = s_frame_cb_ctx;
+    portEXIT_CRITICAL(&s_live_frame_lock);
+    if (cb != nullptr) {
+        cb(ctx);
+    }
+}
+
+void apply_point_cloud(const uint8_t *data, size_t size)
+{
+    if (data == nullptr || size < sizeof(uint32_t) || s_live_frame == nullptr ||
+        s_parsed_points == nullptr) {
+        return;
+    }
+    uint32_t raw_count = 0;
+    std::memcpy(&raw_count, data, sizeof(raw_count));
+    const size_t v5_size =
+        sizeof(uint32_t) + static_cast<size_t>(raw_count) * sizeof(point_v5_t);
+    const size_t legacy_size =
+        sizeof(uint32_t) + static_cast<size_t>(raw_count) * sizeof(emotion_radar_point_t);
+    size_t stride = 0;
+    if (raw_count <= 256U) {
+        if (size == v5_size) {
+            stride = sizeof(point_v5_t);
+        } else if (size == legacy_size) {
+            stride = sizeof(emotion_radar_point_t);
+        } else if (size >= v5_size) {
+            stride = sizeof(point_v5_t);
+        } else if (size >= legacy_size) {
+            stride = sizeof(emotion_radar_point_t);
+        }
+    }
+    if (stride == 0) {
+        static TickType_t s_last_invalid_pc_log = 0;
+        const TickType_t now = xTaskGetTickCount();
+        if (s_last_invalid_pc_log == 0 || now - s_last_invalid_pc_log >= pdMS_TO_TICKS(5000)) {
+            s_last_invalid_pc_log = now == 0 ? 1 : now;
+            ESP_LOGW(kTag, "invalid point cloud payload: count=%" PRIu32 " size=%u", raw_count,
+                     static_cast<unsigned>(size));
+        }
+        return;
+    }
+
+    if (!s_uart_pc_logged) {
+        s_uart_pc_logged = true;
+        ESP_LOGI(kTag, "UART 0x0A08 point cloud active: count=%" PRIu32 " stride=%u", raw_count,
+                 static_cast<unsigned>(stride));
+    }
+
+    emotion_radar_cloud_point_t *parsed = s_parsed_points;
+    uint16_t parsed_count = 0;
+    const uint8_t *pts_ptr = data + sizeof(uint32_t);
+    for (uint32_t i = 0; i < raw_count && parsed_count < EMOTION_RADAR_MAX_POINTS; ++i) {
+        const uint8_t *entry = pts_ptr + static_cast<size_t>(i) * stride;
+        if (stride == sizeof(point_v5_t)) {
+            point_v5_t pt = {};
+            std::memcpy(&pt, entry, sizeof(pt));
+            if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z)) {
+                continue;
+            }
+            parsed[parsed_count].x = pt.x;
+            parsed[parsed_count].y = pt.y;
+            parsed[parsed_count].z = pt.z;
+            parsed[parsed_count].cluster_id = pt.cluster_id;
+            parsed[parsed_count].velocity = std::isfinite(pt.velocity) ? pt.velocity : 0.0F;
+            ++parsed_count;
+        } else {
+            emotion_radar_point_t pt = {};
+            std::memcpy(&pt, entry, sizeof(pt));
+            if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z)) {
+                continue;
+            }
+            parsed[parsed_count].x = pt.x;
+            parsed[parsed_count].y = pt.y;
+            parsed[parsed_count].z = pt.z;
+            parsed[parsed_count].cluster_id = pt.cluster_id;
+            parsed[parsed_count].velocity = static_cast<float>(pt.dop_idx - 16) * 0.1808F;
+            ++parsed_count;
+        }
+    }
+
+    const int64_t now_ms = esp_timer_get_time() / 1000;
+    bool notify_now = false;
+    portENTER_CRITICAL(&s_live_frame_lock);
+    s_live_frame->point_count = parsed_count;
+    if (parsed_count > 0) {
+        std::memcpy(s_live_frame->points, parsed,
+                    static_cast<size_t>(parsed_count) * sizeof(emotion_radar_cloud_point_t));
+    }
+    s_live_frame->timestamp_ms = now_ms;
+    ++s_live_frame->seq;
+    if (s_last_target_frame_ms == 0 || (now_ms - s_last_target_frame_ms) > 200) {
+        notify_now = true;
+    }
+    portEXIT_CRITICAL(&s_live_frame_lock);
+
+    if (notify_now) {
+        notify_frame_callback();
+    }
+}
+
+void apply_range_fft(const uint8_t *data, size_t size)
+{
+    if (data == nullptr || s_live_frame == nullptr || size < 4 || (size % 4) != 0) {
+        return;
+    }
+    const size_t bins = std::min<size_t>(size / 4, EMOTION_RADAR_RANGE_FFT_BINS);
+    if (!s_uart_fft_logged) {
+        s_uart_fft_logged = true;
+        ESP_LOGI(kTag, "UART 0x0E02 range FFT active: len=%u bins=%u",
+                 static_cast<unsigned>(size), static_cast<unsigned>(bins));
+    }
+    for (size_t k = 0; k < bins; ++k) {
+        int16_t iq[2] = {};
+        std::memcpy(iq, data + k * 4, sizeof(iq));
+        const float mag = std::hypotf(static_cast<float>(iq[0]), static_cast<float>(iq[1]));
+        s_fft_scratch[k] = 20.0F * std::log10f(mag + 1.0F);
+    }
+
+    const int64_t now_ms = esp_timer_get_time() / 1000;
+    bool notify_now = false;
+    portENTER_CRITICAL(&s_live_frame_lock);
+    s_live_frame->fft_bin_count = static_cast<uint8_t>(bins);
+    std::memcpy(s_live_frame->fft_mag_db, s_fft_scratch, bins * sizeof(float));
+    s_live_frame->timestamp_ms = now_ms;
+    ++s_live_frame->seq;
+    if (s_last_target_frame_ms == 0 || (now_ms - s_last_target_frame_ms) > 200) {
+        notify_now = true;
+    }
+    portEXIT_CRITICAL(&s_live_frame_lock);
+
+    if (notify_now) {
+        notify_frame_callback();
+    }
+}
+
 void apply_targets(const uint8_t *data, size_t size)
 {
     int32_t raw_count = 0;
@@ -1068,9 +1403,26 @@ void apply_targets(const uint8_t *data, size_t size)
         sizeof(raw_count) + static_cast<size_t>(raw_count) * sizeof(target_t);
     const size_t legacy_size =
         sizeof(raw_count) + static_cast<size_t>(raw_count) * sizeof(target_legacy_t);
-    const bool compact = raw_count >= 0 && raw_count <= 4 && size >= compact_size;
-    const bool legacy = raw_count >= 0 && raw_count <= 4 && size >= legacy_size;
-    if (!compact && !legacy) {
+    const size_t v5_size =
+        sizeof(raw_count) + static_cast<size_t>(raw_count) * sizeof(target_v5_t);
+    const bool count_valid = raw_count >= 0 && raw_count <= EMOTION_RADAR_MAX_TARGETS;
+    size_t target_stride = 0;
+    if (count_valid) {
+        if (size == v5_size) {
+            target_stride = sizeof(target_v5_t);
+        } else if (size == legacy_size) {
+            target_stride = sizeof(target_legacy_t);
+        } else if (size == compact_size) {
+            target_stride = sizeof(target_t);
+        } else if (size >= v5_size) {
+            target_stride = sizeof(target_v5_t);
+        } else if (size >= legacy_size) {
+            target_stride = sizeof(target_legacy_t);
+        } else if (size >= compact_size) {
+            target_stride = sizeof(target_t);
+        }
+    }
+    if (!count_valid || target_stride == 0) {
         static TickType_t s_last_invalid_log = 0;
         const TickType_t now = xTaskGetTickCount();
         if (s_last_invalid_log == 0 || now - s_last_invalid_log >= pdMS_TO_TICKS(5000)) {
@@ -1080,25 +1432,44 @@ void apply_targets(const uint8_t *data, size_t size)
         }
         return;
     }
-    const size_t target_stride = legacy ? sizeof(target_legacy_t) : sizeof(target_t);
 
-    float target_x[4] = {};
-    float target_y[4] = {};
-    float target_z[4] = {};
+    float target_x[EMOTION_RADAR_MAX_TARGETS] = {};
+    float target_y[EMOTION_RADAR_MAX_TARGETS] = {};
+    float target_z[EMOTION_RADAR_MAX_TARGETS] = {};
+    emotion_radar_raw_target_t raw_targets[EMOTION_RADAR_MAX_TARGETS] = {};
+    uint8_t raw_target_count = 0;
     bool area_has_target[4] = {};
     uint8_t area_target_count[4] = {};
     const emotion_radar_config_t config = copy_config();
     uint8_t filtered_count = 0;
     for (int32_t index = 0; index < raw_count; ++index) {
+        const uint8_t *entry = data + sizeof(raw_count) + static_cast<size_t>(index) * target_stride;
         target_t target = {};
-        std::memcpy(&target, data + sizeof(raw_count) + static_cast<size_t>(index) * target_stride,
-                    sizeof(target));
+        std::memcpy(&target, entry, sizeof(target));
+        if (std::isfinite(target.x) && std::isfinite(target.y) && std::isfinite(target.z) &&
+            raw_target_count < EMOTION_RADAR_MAX_TARGETS) {
+            raw_targets[raw_target_count].x = target.x;
+            raw_targets[raw_target_count].y = target.y;
+            raw_targets[raw_target_count].z = target.z;
+            if (target_stride == sizeof(target_v5_t)) {
+                target_v5_t v5 = {};
+                std::memcpy(&v5, entry, sizeof(v5));
+                raw_targets[raw_target_count].track_id = v5.track_id;
+                raw_targets[raw_target_count].velocity = std::isfinite(v5.aux1) ? v5.aux1 : 0.0F;
+            } else {
+                raw_targets[raw_target_count].track_id = index;
+                raw_targets[raw_target_count].velocity = 0.0F;
+            }
+            ++raw_target_count;
+        }
         if (!target_in_working_volume(target, config)) {
             continue;
         }
-        target_x[filtered_count] = target.x;
-        target_y[filtered_count] = target.y;
-        target_z[filtered_count] = target.z;
+        if (filtered_count < EMOTION_RADAR_MAX_TARGETS) {
+            target_x[filtered_count] = target.x;
+            target_y[filtered_count] = target.y;
+            target_z[filtered_count] = target.z;
+        }
         const int column_index = static_cast<int>((target.x - kTargetXMin) / 0.6F);
         const int row_index = static_cast<int>((target.y - kTargetYMin) / 0.6F);
         if (column_index >= 0 && column_index <= 10 && row_index >= 0 && row_index <= 10) {
@@ -1169,6 +1540,20 @@ void apply_targets(const uint8_t *data, size_t size)
     if (changed) {
         publish_state();
     }
+    if (s_live_frame != nullptr) {
+        const int64_t now_ms = esp_timer_get_time() / 1000;
+        portENTER_CRITICAL(&s_live_frame_lock);
+        s_live_frame->raw_target_count = raw_target_count;
+        if (raw_target_count > 0) {
+            std::memcpy(s_live_frame->raw_targets, raw_targets,
+                        static_cast<size_t>(raw_target_count) * sizeof(emotion_radar_raw_target_t));
+        }
+        s_live_frame->timestamp_ms = now_ms;
+        ++s_live_frame->seq;
+        s_last_target_frame_ms = now_ms;
+        portEXIT_CRITICAL(&s_live_frame_lock);
+        notify_frame_callback();
+    }
 }
 
 void apply_config_response(uint16_t type, const uint8_t *data, size_t size)
@@ -1222,24 +1607,154 @@ void apply_config_response(uint16_t type, const uint8_t *data, size_t size)
     }
 }
 
+EventBits_t power_cycle_radar_and_wait_silently(uint32_t timeout_ms)
+{
+    if (s_version_events == nullptr) {
+        return 0;
+    }
+    gpio_set_level(kPowerGpio, 0);
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    flush_radar_rx();
+
+    portENTER_CRITICAL(&s_version_lock);
+    s_saw_app_frame = false;
+    s_last_app_frame_tick = 0;
+    s_bootloader_waiting = false;
+    s_bootloader_c_count = 0;
+    s_bootloader_gap_count = 0;
+    s_bootloader_sync_byte = 0;
+    s_bootloader_sync_tick = 0;
+    s_silent_rx_bytes = 0;
+    s_silent_rx_sample_len = 0;
+    s_silent_bootloader_probe = true;
+    portEXIT_CRITICAL(&s_version_lock);
+
+    xEventGroupClearBits(s_version_events, kBootloaderSyncBit | kAppFrameReceivedBit);
+    gpio_set_level(kPowerGpio, 1);
+
+    const EventBits_t bits = xEventGroupWaitBits(
+        s_version_events, kBootloaderSyncBit | kAppFrameReceivedBit,
+        pdTRUE, pdFALSE, pdMS_TO_TICKS(timeout_ms));
+    set_silent_bootloader_probe(false);
+    return bits;
+}
+
 void config_sync_task(void *)
 {
-    vTaskDelay(pdMS_TO_TICKS(700));
     esp_err_t version_err = ESP_ERR_TIMEOUT;
-    if (bootloader_waiting()) {
-        version_err = ESP_ERR_INVALID_STATE;
-        ESP_LOGW(kTag, "radar is already in bootloader mode; skipping application version query");
-    } else {
-        for (unsigned attempt = 1; attempt <= 3; ++attempt) {
-            version_err = emotion_radar_request_version(1000);
-            if (version_err == ESP_OK) {
-                break;
+    if (s_product_upgrade_skipped) {
+        vTaskDelay(pdMS_TO_TICKS(700));
+        if (bootloader_waiting()) {
+            version_err = ESP_ERR_INVALID_STATE;
+            ESP_LOGW(kTag, "radar is already in bootloader mode; skipping application version query");
+        } else {
+            for (unsigned attempt = 1; attempt <= 3; ++attempt) {
+                version_err = emotion_radar_request_version(1000);
+                if (version_err == ESP_OK || bootloader_waiting()) {
+                    break;
+                }
+                ESP_LOGW(kTag, "radar version query %u/3 failed: %s",
+                         attempt, esp_err_to_name(version_err));
+                vTaskDelay(pdMS_TO_TICKS(250));
             }
-            ESP_LOGW(kTag, "radar version query %u/3 failed: %s",
-                     attempt, esp_err_to_name(version_err));
-            vTaskDelay(pdMS_TO_TICKS(250));
+        }
+    } else {
+        const uint32_t initial_wait_ms =
+            kAppBaud != kBootloaderBaud ? kAppProbeWaitMs : kSilentBootloaderWaitMs;
+        ESP_LOGI(kTag,
+                 "listening silently on radar UART (%d bps) up to %u ms before version query",
+                 s_current_baud, static_cast<unsigned>(initial_wait_ms));
+        const EventBits_t boot_bits = finish_silent_bootloader_wait(initial_wait_ms);
+        if ((boot_bits & kAppFrameReceivedBit) != 0) {
+            ESP_LOGI(kTag, "radar application frame received during initial silent listen");
+            for (unsigned attempt = 1; attempt <= 3; ++attempt) {
+                version_err = emotion_radar_request_version(1000);
+                if (version_err == ESP_OK || bootloader_waiting()) {
+                    break;
+                }
+                ESP_LOGW(kTag, "radar version query %u/3 failed: %s",
+                         attempt, esp_err_to_name(version_err));
+                vTaskDelay(pdMS_TO_TICKS(250));
+            }
+        } else if ((boot_bits & kBootloaderSyncBit) != 0 || bootloader_waiting()) {
+            version_err = ESP_ERR_INVALID_STATE;
+            ESP_LOGW(kTag, "radar bootloader detected during silent listen; skipping version query");
+        } else if (kAppBaud != kBootloaderBaud) {
+            log_silent_probe_summary("initial app-baud silent listen", initial_wait_ms);
+            version_err = emotion_radar_request_version(500);
+            if (version_err != ESP_OK && !bootloader_waiting() && !application_recently_active(3000)) {
+                ESP_LOGI(kTag, "no radar response at %d bps; probing %d bps silently for %u ms",
+                         kAppBaud, kBootloaderBaud, static_cast<unsigned>(kSilentBootloaderWaitMs));
+                set_radar_baud(kBootloaderBaud);
+                begin_silent_bootloader_probe();
+                const EventBits_t fallback_bits = finish_silent_bootloader_wait(kSilentBootloaderWaitMs);
+                if ((fallback_bits & kAppFrameReceivedBit) != 0) {
+                    ESP_LOGI(kTag, "radar application frame received at %d bps", kBootloaderBaud);
+                    for (unsigned attempt = 1; attempt <= 3; ++attempt) {
+                        version_err = emotion_radar_request_version(1000);
+                        if (version_err == ESP_OK || bootloader_waiting()) {
+                            break;
+                        }
+                        ESP_LOGW(kTag, "radar version query %u/3 failed: %s",
+                                 attempt, esp_err_to_name(version_err));
+                        vTaskDelay(pdMS_TO_TICKS(250));
+                    }
+                } else if ((fallback_bits & kBootloaderSyncBit) != 0 || bootloader_waiting()) {
+                    version_err = ESP_ERR_INVALID_STATE;
+                    ESP_LOGW(kTag, "radar bootloader detected at %d bps; skipping version query",
+                             kBootloaderBaud);
+                } else {
+                    log_silent_probe_summary("115200 silent listen", kSilentBootloaderWaitMs);
+                    for (unsigned attempt = 1; attempt <= 3; ++attempt) {
+                        version_err = emotion_radar_request_version(1000);
+                        if (version_err == ESP_OK || bootloader_waiting()) {
+                            break;
+                        }
+                        ESP_LOGW(kTag, "radar version query %u/3 failed: %s",
+                                 attempt, esp_err_to_name(version_err));
+                        vTaskDelay(pdMS_TO_TICKS(250));
+                    }
+                    if (version_err != ESP_OK && !bootloader_waiting() &&
+                        !application_recently_active(3000)) {
+                        ESP_LOGW(kTag,
+                                 "radar version queries timed out; power cycling radar and listening silently %u ms",
+                                 static_cast<unsigned>(kSilentBootloaderWaitMs));
+                        const EventBits_t pc_bits = power_cycle_radar_and_wait_silently(kSilentBootloaderWaitMs);
+                        if ((pc_bits & kAppFrameReceivedBit) != 0) {
+                            ESP_LOGI(kTag, "radar application frame received after power cycle; re-querying version");
+                            version_err = emotion_radar_request_version(1000);
+                        } else if ((pc_bits & kBootloaderSyncBit) == 0 && !bootloader_waiting()) {
+                            log_silent_probe_summary("post-power-cycle silent listen", kSilentBootloaderWaitMs);
+                        }
+                    }
+                }
+            }
+        } else {
+            log_silent_probe_summary("initial silent listen", kSilentBootloaderWaitMs);
+            for (unsigned attempt = 1; attempt <= 3; ++attempt) {
+                version_err = emotion_radar_request_version(1000);
+                if (version_err == ESP_OK || bootloader_waiting()) {
+                    break;
+                }
+                ESP_LOGW(kTag, "radar version query %u/3 failed: %s",
+                         attempt, esp_err_to_name(version_err));
+                vTaskDelay(pdMS_TO_TICKS(250));
+            }
+            if (version_err != ESP_OK && !bootloader_waiting() && !application_recently_active(3000)) {
+                ESP_LOGW(kTag,
+                         "radar version queries timed out; power cycling radar and listening silently %u ms",
+                         static_cast<unsigned>(kSilentBootloaderWaitMs));
+                const EventBits_t pc_bits = power_cycle_radar_and_wait_silently(kSilentBootloaderWaitMs);
+                if ((pc_bits & kAppFrameReceivedBit) != 0) {
+                    ESP_LOGI(kTag, "radar application frame received after power cycle; re-querying version");
+                    version_err = emotion_radar_request_version(1000);
+                } else if ((pc_bits & kBootloaderSyncBit) == 0 && !bootloader_waiting()) {
+                    log_silent_probe_summary("post-power-cycle silent listen", kSilentBootloaderWaitMs);
+                }
+            }
         }
     }
+    bool upgrade_succeeded = false;
 #if CONFIG_EMOTION_RADAR_EMBEDDED_FIRMWARE
     const emotion_radar_version_t target = embedded_version();
     radar_upgrade_journal_t journal = {};
@@ -1260,16 +1775,16 @@ void config_sync_task(void *)
 #if CONFIG_EMOTION_RADAR_AUTO_UPGRADE
     if (!s_product_upgrade_skipped && !should_upgrade && version_err == ESP_OK) {
         const emotion_radar_version_t current = copy_version();
-        if (compare_versions(current, target) >= 0) {
+        if (same_version(current, target)) {
             clear_upgrade_journal();
-            ESP_LOGI(kTag, "radar firmware %u.%u.%u.%u is not older than embedded %u.%u.%u.%u",
+            ESP_LOGI(kTag, "radar firmware %u.%u.%u.%u matches embedded %u.%u.%u.%u",
                      static_cast<unsigned>(current.project), static_cast<unsigned>(current.major),
                      static_cast<unsigned>(current.minor), static_cast<unsigned>(current.patch),
                      static_cast<unsigned>(target.project), static_cast<unsigned>(target.major),
                      static_cast<unsigned>(target.minor), static_cast<unsigned>(target.patch));
         } else {
             ESP_LOGI(kTag,
-                     "radar firmware is older and will be updated: installed=%u.%u.%u.%u embedded=%u.%u.%u.%u",
+                     "radar firmware differs and will be updated: installed=%u.%u.%u.%u embedded=%u.%u.%u.%u",
                      static_cast<unsigned>(current.project), static_cast<unsigned>(current.major),
                      static_cast<unsigned>(current.minor), static_cast<unsigned>(current.patch),
                      static_cast<unsigned>(target.project), static_cast<unsigned>(target.major),
@@ -1287,7 +1802,10 @@ void config_sync_task(void *)
     }
     if (should_upgrade) {
         const esp_err_t upgrade_err = emotion_radar_upgrade_embedded_firmware();
-        if (upgrade_err != ESP_OK) {
+        if (upgrade_err == ESP_OK) {
+            upgrade_succeeded = true;
+            version_err = ESP_OK;
+        } else {
             ESP_LOGE(kTag, "radar firmware upgrade/recovery failed: %s",
                      esp_err_to_name(upgrade_err));
         }
@@ -1304,6 +1822,10 @@ void config_sync_task(void *)
            does not push host defaults first. Sensitivity, install mode and
            the Z range can filter a person at the fixture down to all zeros. */
         ESP_LOGI(kTag, "product mode; radar configuration sync skipped");
+    } else if (version_err != ESP_OK && !upgrade_succeeded && !application_recently_active(30000)) {
+        ESP_LOGW(kTag, "radar unresponsive (no version/app frame and no bootloader 'C'/NAK); saved configuration sync skipped");
+    } else if (!radar_supports_host_config()) {
+        ESP_LOGI(kTag, "radar project 5 does not support host config commands; UART config sync skipped");
     } else {
         const emotion_radar_config_t config = copy_config();
         const esp_err_t err = send_config_to_radar(config, nullptr);
@@ -1346,13 +1868,22 @@ void radar_task(void *)
         expire_occupancy_if_needed();
         uint8_t byte = 0;
         if (!read_uart_byte(&byte, pdMS_TO_TICKS(500))) {
+            header_size = 0;
             continue;
         }
+        record_silent_rx_byte(byte);
         if (header_size == 0 && byte != 0x01) {
-            // dna_esp32 only treats 'C' as bootloader when the application is
-            // not producing Andar frames. A lone 0x43 between occupancy/version
-            // frames is not enough to skip the 0x3000 upgrade command.
-            if (byte == 'C') {
+            if (silent_bootloader_probe() && !application_recently_active(2000)) {
+                if (byte == 'C') {
+                    mark_bootloader_sync_byte(byte);
+                    ESP_LOGW(kTag,
+                             "radar bootloader XMODEM request detected during silent listen (0x%02x)",
+                             static_cast<unsigned>(byte));
+                }
+            } else if (byte == 'C') {
+                // dna_esp32 only treats 'C' as bootloader when the application is
+                // not producing Andar frames. A lone 0x43 between occupancy/version
+                // frames is not enough to skip the 0x3000 upgrade command.
                 if (!application_recently_active(1000) && note_bootloader_request_byte()) {
                     ESP_LOGW(kTag, "radar bootloader XMODEM request detected");
                 }
@@ -1422,7 +1953,8 @@ void radar_task(void *)
             radar_version_payload_t version = {};
             if (parse_version_payload(type, frame, len, &version)) {
                 set_version(version, type == kFirmwareVersionFrame);
-            } else if (!(type == kStartupVersionFrame && len > 32)) {
+            } else if (!(type == kStartupVersionFrame && len > 32) &&
+                       !(type == kFirmwareVersionFrame && len == 0)) {
                 ESP_LOGW(kTag, "invalid radar version payload: type=0x%04x len=%u",
                          static_cast<unsigned>(type), static_cast<unsigned>(len));
             }
@@ -1430,6 +1962,10 @@ void radar_task(void *)
             apply_presence(reinterpret_cast<const presence_frame_t *>(frame));
         } else if (type == kTargetFrame && len >= sizeof(int32_t)) {
             apply_targets(frame, len);
+        } else if (type == kPointCloudFrame && len >= sizeof(uint32_t)) {
+            apply_point_cloud(frame, len);
+        } else if (type == kRangeFftFrame && len >= 4) {
+            apply_range_fft(frame, len);
         } else if (type == kNoiseAreaResponseFrame || type == kDetectAreaResponseFrame ||
                    type == kSensitivityResponseFrame || type == kTriggerSpeedResponseFrame ||
                    type == kZRangeResponseFrame || type == kInstallModeResponseFrame) {
@@ -1475,7 +2011,6 @@ extern "C" esp_err_t emotion_radar_start_ex(bool skip_upgrade)
     if (err != ESP_OK) {
         return err;
     }
-    gpio_set_level(kPowerGpio, 1);
 
     uart_config_t config = {};
     config.baud_rate = CONFIG_EMOTION_RADAR_BAUD;
@@ -1500,6 +2035,30 @@ extern "C" esp_err_t emotion_radar_start_ex(bool skip_upgrade)
             return ESP_ERR_NO_MEM;
         }
     }
+    if (s_live_frame == nullptr) {
+        s_live_frame = static_cast<emotion_radar_live_frame_t *>(heap_caps_calloc(
+            1, sizeof(emotion_radar_live_frame_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (s_live_frame == nullptr) {
+            s_live_frame = static_cast<emotion_radar_live_frame_t *>(heap_caps_calloc(
+                1, sizeof(emotion_radar_live_frame_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        }
+        if (s_live_frame == nullptr) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    if (s_parsed_points == nullptr) {
+        s_parsed_points = static_cast<emotion_radar_cloud_point_t *>(heap_caps_calloc(
+            EMOTION_RADAR_MAX_POINTS, sizeof(emotion_radar_cloud_point_t),
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (s_parsed_points == nullptr) {
+            s_parsed_points = static_cast<emotion_radar_cloud_point_t *>(heap_caps_calloc(
+                EMOTION_RADAR_MAX_POINTS, sizeof(emotion_radar_cloud_point_t),
+                MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        }
+        if (s_parsed_points == nullptr) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
     if (s_rx_ring == nullptr) {
         psram_ringbuf_config_t ring_config = psram_ringbuf_default_config(kRxRingSize);
         s_rx_ring = psram_ringbuf_create(&ring_config);
@@ -1507,16 +2066,23 @@ extern "C" esp_err_t emotion_radar_start_ex(bool skip_upgrade)
             return ESP_ERR_NO_MEM;
         }
     }
+    if (!s_product_upgrade_skipped) {
+        begin_silent_bootloader_probe();
+    }
+    gpio_set_level(kPowerGpio, 1);
+    s_current_baud = CONFIG_EMOTION_RADAR_BAUD;
     if (xTaskCreate(radar_task, "emotion_radar", CONFIG_EMOTION_RADAR_TASK_STACK_SIZE,
                     nullptr, 3, &s_task) != pdPASS) {
         s_task = nullptr;
+        set_silent_bootloader_probe(false);
         return ESP_ERR_NO_MEM;
     }
     if (xTaskCreate(config_sync_task, "radar_cfg_sync", 4096, nullptr, 3, nullptr) != pdPASS) {
+        set_silent_bootloader_probe(false);
         ESP_LOGW(kTag, "failed to create radar configuration sync task");
     }
-    ESP_LOGI(kTag, "radar ready: UART%d TX=%d RX=%d power=%d", CONFIG_EMOTION_RADAR_UART,
-             kTxGpio, kRxGpio, kPowerGpio);
+    ESP_LOGI(kTag, "radar ready: UART%d baud=%d TX=%d RX=%d power=%d",
+             CONFIG_EMOTION_RADAR_UART, s_current_baud, kTxGpio, kRxGpio, kPowerGpio);
     return ESP_OK;
 }
 
@@ -1632,11 +2198,21 @@ esp_err_t upgrade_firmware_locked(const uint8_t *firmware, size_t firmware_size,
         if (result == ESP_OK) {
             // From this point onward, only a successfully parsed application
             // frame proves that the radar has left the bootloader.
+            ESP_LOGI(kTag, "radar bootloader request sent (baud=%d)", s_current_baud);
+            vTaskDelay(pdMS_TO_TICKS(150));
+            if (s_current_baud != kBootloaderBaud) {
+                set_radar_baud(kBootloaderBaud);
+            } else {
+                flush_radar_rx();
+            }
+            set_bootloader_waiting(false);
             set_bootloader_waiting(true);
-            ESP_LOGI(kTag, "radar bootloader request sent");
         }
     } else {
         ESP_LOGW(kTag, "resuming transfer to radar bootloader without sending 0x3000");
+        if (s_current_baud != kBootloaderBaud) {
+            set_radar_baud(kBootloaderBaud);
+        }
     }
     if (result == ESP_OK) {
         result = xmodem_transmit(firmware, firmware_size);
@@ -1650,6 +2226,9 @@ esp_err_t upgrade_firmware_locked(const uint8_t *firmware, size_t firmware_size,
         uart_flush_input(static_cast<uart_port_t>(CONFIG_EMOTION_RADAR_UART));
         if (s_rx_ring != nullptr) {
             psram_ringbuf_clear(s_rx_ring);
+        }
+        if (s_current_baud != kAppBaud) {
+            set_radar_baud(kAppBaud);
         }
         gpio_set_level(kPowerGpio, 1);
         vTaskDelay(pdMS_TO_TICKS(2000));
@@ -1792,6 +2371,11 @@ extern "C" esp_err_t emotion_radar_apply_config(const emotion_radar_config_t *co
         publish_state();
     }
 
+    if (!radar_supports_host_config()) {
+        ESP_LOGI(kTag, "radar configuration saved to NVS (UART config skipped for project 5)");
+        return ESP_OK;
+    }
+
     err = send_config_to_radar(*config, &previous);
     if (err != ESP_OK) {
         ESP_LOGW(kTag, "radar configuration saved but UART apply failed: %s",
@@ -1804,9 +2388,11 @@ extern "C" esp_err_t emotion_radar_apply_config(const emotion_radar_config_t *co
 
 extern "C" esp_err_t emotion_radar_reset_presence(void)
 {
-    const esp_err_t err = send_control(kSetNoPresence);
-    if (err != ESP_OK) {
-        return err;
+    if (radar_supports_host_config()) {
+        const esp_err_t err = send_control(kSetNoPresence);
+        if (err != ESP_OK) {
+            return err;
+        }
     }
     portENTER_CRITICAL(&s_state_lock);
     s_pir_detected = false;
@@ -1906,4 +2492,25 @@ extern "C" esp_err_t emotion_radar_register_point_cloud_callback(
     emotion_radar_point_cloud_cb_t cb, void *user_ctx)
 {
     return emotion_radar_spi_register_callback(cb, user_ctx);
+}
+
+extern "C" esp_err_t emotion_radar_get_live_frame(emotion_radar_live_frame_t *out)
+{
+    if (out == nullptr || s_live_frame == nullptr) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    portENTER_CRITICAL(&s_live_frame_lock);
+    std::memcpy(out, s_live_frame, sizeof(*out));
+    portEXIT_CRITICAL(&s_live_frame_lock);
+    return ESP_OK;
+}
+
+extern "C" esp_err_t emotion_radar_register_frame_callback(
+    emotion_radar_frame_cb_t cb, void *user_ctx)
+{
+    portENTER_CRITICAL(&s_live_frame_lock);
+    s_frame_cb = cb;
+    s_frame_cb_ctx = user_ctx;
+    portEXIT_CRITICAL(&s_live_frame_lock);
+    return ESP_OK;
 }
