@@ -639,18 +639,21 @@ bool drain_uart_to_ring(TickType_t timeout)
     if (s_rx_ring == nullptr) {
         return false;
     }
-    uint8_t chunk[64] = {};
     const uart_port_t uart = static_cast<uart_port_t>(CONFIG_EMOTION_RADAR_UART);
-    const TickType_t wait = psram_ringbuf_count(s_rx_ring) > 0 ? 0 : timeout;
-    int count = uart_read_bytes(uart, chunk, sizeof(chunk), wait);
-    if (count <= 0) {
-        return psram_ringbuf_count(s_rx_ring) > 0;
+    const bool ring_empty = psram_ringbuf_count(s_rx_ring) == 0;
+    if (ring_empty && timeout > 0) {
+        uint8_t first = 0;
+        if (uart_read_bytes(uart, &first, 1, timeout) != 1) {
+            return false;
+        }
+        (void)psram_ringbuf_write(s_rx_ring, &first, 1);
     }
-    (void)psram_ringbuf_write(s_rx_ring, chunk, static_cast<size_t>(count));
+    uint8_t chunk[64] = {};
+    int count = 0;
     while ((count = uart_read_bytes(uart, chunk, sizeof(chunk), 0)) > 0) {
         (void)psram_ringbuf_write(s_rx_ring, chunk, static_cast<size_t>(count));
     }
-    return true;
+    return psram_ringbuf_count(s_rx_ring) > 0;
 }
 
 bool read_uart_byte(uint8_t *value, TickType_t timeout)
