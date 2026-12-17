@@ -78,6 +78,8 @@
 #define EMOTION_NVS_KEY_RADAR_CONFIG "config_v1"
 #define EMOTION_NVS_KEY_RADAR_VERSION "last_version"
 #define EMOTION_NVS_KEY_RADAR_UPGRADE "fw_upgrade"
+#define EMOTION_NVS_KEY_RADAR_COUNTER_VAL "cnt_val_v1"
+#define EMOTION_NVS_KEY_RADAR_COUNTER_CFG "cnt_cfg_v1"
 #define EMOTION_NVS_KEY_HVAC_STATE "state"
 #define EMOTION_NVS_KEY_HVAC_AC_MODEL "ac_model_id"
 #define EMOTION_NVS_KEY_RC_IRCODEID "ircodeid"

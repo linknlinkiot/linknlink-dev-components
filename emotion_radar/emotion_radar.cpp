@@ -19,6 +19,7 @@
 
 #include "emotion_event_bus.h"
 #include "emotion_nvs.h"
+#include "emotion_radar_counter.h"
 #include "emotion_radar_protocol.h"
 #include "emotion_radar_spi.h"
 #include "psram_ringbuf.h"
@@ -1341,6 +1342,7 @@ void apply_point_cloud(const uint8_t *data, size_t size)
     }
 
     const int64_t now_ms = esp_timer_get_time() / 1000;
+    emotion_radar_counter_on_point_cloud(parsed, parsed_count, now_ms);
     bool notify_now = false;
     portENTER_CRITICAL(&s_live_frame_lock);
     s_live_frame->point_count = parsed_count;
@@ -1379,6 +1381,7 @@ void apply_range_fft(const uint8_t *data, size_t size)
     }
 
     const int64_t now_ms = esp_timer_get_time() / 1000;
+    emotion_radar_counter_on_fft(s_fft_scratch, bins, now_ms);
     bool notify_now = false;
     portENTER_CRITICAL(&s_live_frame_lock);
     s_live_frame->fft_bin_count = static_cast<uint8_t>(bins);
@@ -1542,6 +1545,7 @@ void apply_targets(const uint8_t *data, size_t size)
     }
     if (s_live_frame != nullptr) {
         const int64_t now_ms = esp_timer_get_time() / 1000;
+        emotion_radar_counter_on_targets(raw_targets, raw_target_count, now_ms);
         portENTER_CRITICAL(&s_live_frame_lock);
         s_live_frame->raw_target_count = raw_target_count;
         if (raw_target_count > 0) {
@@ -1983,6 +1987,7 @@ extern "C" esp_err_t emotion_radar_start_ex(bool skip_upgrade)
     s_product_upgrade_skipped = skip_upgrade;
     load_config();
     load_version_cache();
+    emotion_radar_counter_init();
     if (s_tx_mutex == nullptr) {
         s_tx_mutex = xSemaphoreCreateMutex();
         if (s_tx_mutex == nullptr) {

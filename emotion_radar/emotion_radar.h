@@ -153,6 +153,34 @@ typedef void (*emotion_radar_frame_cb_t)(void *user_ctx);
 esp_err_t emotion_radar_get_live_frame(emotion_radar_live_frame_t *out);
 esp_err_t emotion_radar_register_frame_callback(emotion_radar_frame_cb_t cb, void *user_ctx);
 
+typedef struct {
+    bool enabled;
+    bool invert_x;              /**< false: -X -> +X is Enter; true: +X -> -X is Enter */
+    float door_x_center_m;      /**< Doorway threshold center X in meters (default 0.0) */
+    float hysteresis_half_m;    /**< Hysteresis half-width L in meters (default 0.30) */
+    float door_y_min_m;         /**< Doorway Y gate lower bound (default -3.0) */
+    float door_y_max_m;         /**< Doorway Y gate upper bound (default 6.0) */
+    float door_z_min_m;         /**< Doorway Z gate lower bound (default -3.0) */
+    float door_z_max_m;         /**< Doorway Z gate upper bound (default 6.0) */
+    float fft_gate_db;          /**< 0x0E02 over-baseline threshold in dB (0 disables; default 5.0) */
+} emotion_radar_counter_config_t;
+
+typedef struct {
+    uint32_t enter_count;
+    uint32_t exit_count;
+    int32_t net_count;
+    uint32_t seq;
+    bool fft_gate_active;
+    float fft_peak_gain_db;
+} emotion_radar_counter_state_t;
+
+esp_err_t emotion_radar_counter_get_config(emotion_radar_counter_config_t *config);
+esp_err_t emotion_radar_counter_set_config(const emotion_radar_counter_config_t *config);
+esp_err_t emotion_radar_counter_get_state(emotion_radar_counter_state_t *state);
+esp_err_t emotion_radar_counter_reset(void);
+void emotion_radar_counter_tick(void);
+esp_err_t emotion_radar_counter_flush_nvs(void);
+
 #ifdef __cplusplus
 }
 #endif

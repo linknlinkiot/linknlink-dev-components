@@ -28,8 +28,8 @@ if(CONFIG_EMOTION_RADAR_EMBEDDED_FIRMWARE)
 endif()
 
 idf_component_register(
-    SRCS "emotion_radar.cpp" "emotion_radar_spi.cpp"
+    SRCS "emotion_radar.cpp" "emotion_radar_spi.cpp" "emotion_radar_counter.cpp"
     INCLUDE_DIRS "."
-    REQUIRES board_pins esp_driver_gpio esp_driver_spi esp_driver_uart esp_timer freertos heap log emotion_event_bus emotion_nvs psram_ringbuf
+    REQUIRES board_pins esp_driver_gpio esp_driver_spi esp_driver_uart esp_system esp_timer freertos heap log emotion_event_bus emotion_nvs psram_ringbuf
     ${radar_firmware_embed}
 )
