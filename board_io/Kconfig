@@ -1,0 +1,10 @@
+menu "LinknLink Gateway Components"
+
+config LINKNLINK_BOARD_IO
+    bool "Enable IBG3/gateway board_io driver"
+    default n
+    help
+        Compile board_io (LED, relay, button, ADC, factory UART helpers)
+        using board-specific macros from board_pins.h.
+
+endmenu

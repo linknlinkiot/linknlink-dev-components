@@ -1,0 +1,9 @@
+menu "LinknLink RF 433"
+
+config LINKNLINK_RF_433
+    bool "Enable 433 MHz RF UART driver"
+    default n
+    help
+        Compile rf_433 UART driver using board-specific macros from board_pins.h.
+
+endmenu

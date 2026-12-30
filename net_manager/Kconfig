@@ -1,0 +1,10 @@
+menu "LinknLink Net Manager"
+
+config LINKNLINK_NET_MANAGER
+    bool "Enable multi-uplink net_manager (Ethernet/Wi-Fi/4G)"
+    default n
+    help
+        Compile net_manager to coordinate W5500 Ethernet bridge, Wi-Fi STA,
+        and 4G PPP uplinks.
+
+endmenu

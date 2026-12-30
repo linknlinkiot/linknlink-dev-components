@@ -1,0 +1,10 @@
+menu "LinknLink RS-485"
+
+config LINKNLINK_RS485
+    bool "Enable dual-port RS-485 bus/Modbus/DLT645 driver"
+    default n
+    help
+        Compile rs485 bus arbiter, Modbus RTU, and DL/T645 drivers using
+        board-specific macros from board_pins.h.
+
+endmenu
