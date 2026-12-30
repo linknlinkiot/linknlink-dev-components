@@ -1,0 +1,19 @@
+menu "eMotion VSM"
+
+config EMOTION_VSM_DATA_TIMEOUT_MS
+    int "VSM data freshness timeout (ms)"
+    default 10000
+    range 1000 60000
+    help
+        If no breath-rate (0x0A14) or heart-rate (0x0A15) frame is received
+        within this duration, emotion_vsm_get_state() reports valid=false.
+
+config EMOTION_VSM_PHASE_HISTORY_LEN
+    int "VSM phase waveform ring buffer length"
+    default 64
+    range 16 256
+    help
+        Number of recent 0x0A13 phase samples retained in RAM for incremental
+        HTTP polling or custom ESP32-side signal-processing algorithms.
+
+endmenu

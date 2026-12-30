@@ -110,6 +110,22 @@ typedef void (*emotion_radar_point_cloud_cb_t)(const emotion_radar_point_t *poin
                                                void *user_ctx);
 
 /**
+ * Callback invoked for each validated Andar frame received over UART.
+ * The payload pointer is valid only for the duration of this callback.
+ */
+typedef void (*emotion_radar_frame_cb_t)(uint16_t type,
+                                         const uint8_t *payload,
+                                         size_t payload_size,
+                                         void *user_ctx);
+
+/**
+ * Register a consumer callback for validated UART frames (e.g. VSM frames
+ * 0x0A13/0x0A14/0x0A15 or custom radar extensions). Pass cb = NULL to unregister.
+ */
+esp_err_t emotion_radar_register_frame_callback(emotion_radar_frame_cb_t cb,
+                                                void *user_ctx);
+
+/**
  * Register a consumer callback for SPI 0x0A08 point-cloud frames.
  * Pass cb = NULL to unregister. Returns ESP_ERR_NOT_SUPPORTED when
  * EMOTION_RADAR_ENABLE_SPI_POINT_CLOUD is 0.

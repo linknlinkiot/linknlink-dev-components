@@ -61,4 +61,19 @@ config EMOTION_RADAR_SPI_POINT_CLOUD
         60 GHz radar while keeping UART2 active for radar control, config,
         targets, presence, and XMODEM firmware updates.
 
+config EMOTION_RADAR_SKIP_UART_CONFIG_SYNC
+    bool "Skip presence-radar UART config sync commands (0x0201/0x0202/0x0204)"
+    default n
+    help
+        Do not transmit or apply presence-radar UART configuration commands
+        (sensitivity, trigger speed, install mode, z-range, noise/detect areas).
+        Useful for alternate radar firmwares such as VSM that do not support them.
+
+config EMOTION_RADAR_IGNORE_PROJECT_MATCH
+    bool "Ignore project ID when comparing embedded radar firmware version"
+    default n
+    help
+        Compare only major.minor.patch (matching dna_esp32) when checking
+        embedded radar firmware upgrades and recovery journals.
+
 endmenu

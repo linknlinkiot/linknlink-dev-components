@@ -161,6 +161,9 @@ uint32_t s_presence_seq = 0;
 portMUX_TYPE s_state_lock = portMUX_INITIALIZER_UNLOCKED;
 portMUX_TYPE s_config_lock = portMUX_INITIALIZER_UNLOCKED;
 portMUX_TYPE s_version_lock = portMUX_INITIALIZER_UNLOCKED;
+portMUX_TYPE s_frame_cb_lock = portMUX_INITIALIZER_UNLOCKED;
+emotion_radar_frame_cb_t s_frame_cb = nullptr;
+void *s_frame_cb_ctx = nullptr;
 SemaphoreHandle_t s_tx_mutex = nullptr;
 SemaphoreHandle_t s_operation_mutex = nullptr;
 EventGroupHandle_t s_version_events = nullptr;
@@ -186,8 +189,13 @@ uint16_t crc16_ccitt(const uint8_t *data, size_t size)
 
 int compare_versions(const emotion_radar_version_t &left, const emotion_radar_version_t &right)
 {
+#if CONFIG_EMOTION_RADAR_IGNORE_PROJECT_MATCH
+    const uint8_t lhs[] = {left.major, left.minor, left.patch};
+    const uint8_t rhs[] = {right.major, right.minor, right.patch};
+#else
     const uint8_t lhs[] = {left.project, left.major, left.minor, left.patch};
     const uint8_t rhs[] = {right.project, right.major, right.minor, right.patch};
+#endif
     for (size_t index = 0; index < sizeof(lhs); ++index) {
         if (lhs[index] != rhs[index]) {
             return lhs[index] < rhs[index] ? -1 : 1;
@@ -1244,7 +1252,10 @@ void config_sync_task(void *)
     const emotion_radar_version_t target = embedded_version();
     radar_upgrade_journal_t journal = {};
     const bool recovery_pending = load_upgrade_journal(&journal) &&
-        journal.project == target.project && journal.major == target.major &&
+#if !CONFIG_EMOTION_RADAR_IGNORE_PROJECT_MATCH
+        journal.project == target.project &&
+#endif
+        journal.major == target.major &&
         journal.minor == target.minor && journal.patch == target.patch;
     bool should_upgrade = false;
     if (s_product_upgrade_skipped) {
@@ -1260,16 +1271,16 @@ void config_sync_task(void *)
 #if CONFIG_EMOTION_RADAR_AUTO_UPGRADE
     if (!s_product_upgrade_skipped && !should_upgrade && version_err == ESP_OK) {
         const emotion_radar_version_t current = copy_version();
-        if (compare_versions(current, target) >= 0) {
+        if (same_version(current, target)) {
             clear_upgrade_journal();
-            ESP_LOGI(kTag, "radar firmware %u.%u.%u.%u is not older than embedded %u.%u.%u.%u",
+            ESP_LOGI(kTag, "radar firmware %u.%u.%u.%u matches embedded %u.%u.%u.%u",
                      static_cast<unsigned>(current.project), static_cast<unsigned>(current.major),
                      static_cast<unsigned>(current.minor), static_cast<unsigned>(current.patch),
                      static_cast<unsigned>(target.project), static_cast<unsigned>(target.major),
                      static_cast<unsigned>(target.minor), static_cast<unsigned>(target.patch));
         } else {
             ESP_LOGI(kTag,
-                     "radar firmware is older and will be updated: installed=%u.%u.%u.%u embedded=%u.%u.%u.%u",
+                     "radar firmware differs and will be updated: installed=%u.%u.%u.%u embedded=%u.%u.%u.%u",
                      static_cast<unsigned>(current.project), static_cast<unsigned>(current.major),
                      static_cast<unsigned>(current.minor), static_cast<unsigned>(current.patch),
                      static_cast<unsigned>(target.project), static_cast<unsigned>(target.major),
@@ -1305,6 +1316,9 @@ void config_sync_task(void *)
            the Z range can filter a person at the fixture down to all zeros. */
         ESP_LOGI(kTag, "product mode; radar configuration sync skipped");
     } else {
+#if CONFIG_EMOTION_RADAR_SKIP_UART_CONFIG_SYNC
+        ESP_LOGI(kTag, "UART config sync skipped by configuration");
+#else
         const emotion_radar_config_t config = copy_config();
         const esp_err_t err = send_config_to_radar(config, nullptr);
         if (err == ESP_OK) {
@@ -1313,6 +1327,7 @@ void config_sync_task(void *)
             ESP_LOGW(kTag, "failed to synchronize saved radar configuration: %s",
                      esp_err_to_name(err));
         }
+#endif
 #if EMOTION_RADAR_ENABLE_SPI_POINT_CLOUD
         const esp_err_t spi_err = emotion_radar_spi_start(send_point_cloud_enable);
         if (spi_err == ESP_OK) {
@@ -1430,10 +1445,21 @@ void radar_task(void *)
             apply_presence(reinterpret_cast<const presence_frame_t *>(frame));
         } else if (type == kTargetFrame && len >= sizeof(int32_t)) {
             apply_targets(frame, len);
+#if !CONFIG_EMOTION_RADAR_SKIP_UART_CONFIG_SYNC
         } else if (type == kNoiseAreaResponseFrame || type == kDetectAreaResponseFrame ||
                    type == kSensitivityResponseFrame || type == kTriggerSpeedResponseFrame ||
                    type == kZRangeResponseFrame || type == kInstallModeResponseFrame) {
             apply_config_response(type, frame, len);
+#endif
+        }
+        emotion_radar_frame_cb_t cb = nullptr;
+        void *cb_ctx = nullptr;
+        portENTER_CRITICAL(&s_frame_cb_lock);
+        cb = s_frame_cb;
+        cb_ctx = s_frame_cb_ctx;
+        portEXIT_CRITICAL(&s_frame_cb_lock);
+        if (cb != nullptr) {
+            cb(type, frame, len, cb_ctx);
         }
     }
 }
@@ -1792,6 +1818,10 @@ extern "C" esp_err_t emotion_radar_apply_config(const emotion_radar_config_t *co
         publish_state();
     }
 
+#if CONFIG_EMOTION_RADAR_SKIP_UART_CONFIG_SYNC
+    ESP_LOGI(kTag, "radar configuration saved (UART config sync skipped)");
+    return ESP_OK;
+#else
     err = send_config_to_radar(*config, &previous);
     if (err != ESP_OK) {
         ESP_LOGW(kTag, "radar configuration saved but UART apply failed: %s",
@@ -1800,6 +1830,7 @@ extern "C" esp_err_t emotion_radar_apply_config(const emotion_radar_config_t *co
     }
     ESP_LOGI(kTag, "radar configuration saved and applied");
     return ESP_OK;
+#endif
 }
 
 extern "C" esp_err_t emotion_radar_reset_presence(void)
@@ -1900,6 +1931,16 @@ extern "C" bool emotion_radar_is_present(void)
     present = s_received_valid_frame;
     portEXIT_CRITICAL(&s_state_lock);
     return present;
+}
+
+extern "C" esp_err_t emotion_radar_register_frame_callback(
+    emotion_radar_frame_cb_t cb, void *user_ctx)
+{
+    portENTER_CRITICAL(&s_frame_cb_lock);
+    s_frame_cb = cb;
+    s_frame_cb_ctx = (cb != nullptr) ? user_ctx : nullptr;
+    portEXIT_CRITICAL(&s_frame_cb_lock);
+    return ESP_OK;
 }
 
 extern "C" esp_err_t emotion_radar_register_point_cloud_callback(
