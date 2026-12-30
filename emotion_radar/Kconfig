@@ -76,4 +76,11 @@ config EMOTION_RADAR_IGNORE_PROJECT_MATCH
         Compare only major.minor.patch (matching dna_esp32) when checking
         embedded radar firmware upgrades and recovery journals.
 
+config EMOTION_RADAR_PEOPLE_COUNTER
+    bool "Enable doorway people counter (0x0A08/0x0E02/0x0A04 fusion)"
+    default n
+    help
+        Compile and run emotion_radar_counter.cpp to track bidirectional
+        doorway crossings using point-cloud, Range FFT, and target fusion.
+
 endmenu

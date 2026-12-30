@@ -16,7 +16,7 @@ Reusable ESP-IDF v6.0.x (`ESP32-S3`) component collection maintained by LinknLin
 | [emotion_event_bus](./emotion_event_bus) | Sensor & UI event bus |
 | [emotion_nvs](./emotion_nvs) | Sensor NVS layout & radar config storage |
 | [emotion_opt3004](./emotion_opt3004) | `OPT3004` ambient light sensor driver (`I2C0`) |
-| [emotion_radar](./emotion_radar) | 60 GHz radar UART2 + optional SPI point-cloud (`0x0A08`) driver & XMODEM firmware upgrader (requires `board_pins`) |
+| [emotion_radar](./emotion_radar) | 60 GHz radar UART2 + optional SPI point-cloud (`0x0A08`), Range FFT (`0x0E02`), multi-baudrate XMODEM upgrader, raw frame callback, and opt-in doorway people counter (`CONFIG_EMOTION_RADAR_PEOPLE_COUNTER`) |
 | [emotion_shtxx](./emotion_shtxx) | Optional SHTxx soft-I2C driver with USB-JTAG pin release |
 | [emotion_vsm](./emotion_vsm) | Vital Signs Monitoring (VSM) parser (`0x0A13`/`0x0A14`/`0x0A15`), phase ring buffer, and callback hook on top of `emotion_radar` |
 | [esphome_runtime](./esphome_runtime) | Bundled ESPHome `2026.10.0` C++ runtime & custom patch reference |

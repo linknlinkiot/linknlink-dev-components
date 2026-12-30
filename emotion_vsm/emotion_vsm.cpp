@@ -150,7 +150,7 @@ extern "C" esp_err_t emotion_vsm_init(void)
         return ESP_OK;
     }
 
-    const esp_err_t err = emotion_radar_register_frame_callback(vsm_frame_handler, nullptr);
+    const esp_err_t err = emotion_radar_register_raw_frame_callback(vsm_frame_handler, nullptr);
     if (err != ESP_OK) {
         portENTER_CRITICAL(&s_lock);
         s_initialized = false;
@@ -175,7 +175,7 @@ extern "C" esp_err_t emotion_vsm_deinit(void)
     if (!was_init) {
         return ESP_OK;
     }
-    return emotion_radar_register_frame_callback(nullptr, nullptr);
+    return emotion_radar_register_raw_frame_callback(nullptr, nullptr);
 }
 
 extern "C" esp_err_t emotion_vsm_reset(void)

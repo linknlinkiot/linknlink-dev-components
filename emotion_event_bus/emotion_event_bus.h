@@ -43,6 +43,8 @@ typedef enum {
   EMOTION_IR_LEARNING_BIND_ERROR,
 } emotion_ir_learning_status_t;
 
+#define EMOTION_EVENT_RADAR_MAX_TARGETS 8
+
 typedef struct {
   emotion_event_type_t type;
   int64_t timestamp_us;
@@ -57,9 +59,9 @@ typedef struct {
       uint8_t target_count;
       bool area_occupied[4];
       uint8_t area_target_count[4];
-      float target_x[4];
-      float target_y[4];
-      float target_z[4];
+      float target_x[EMOTION_EVENT_RADAR_MAX_TARGETS];
+      float target_y[EMOTION_EVENT_RADAR_MAX_TARGETS];
+      float target_z[EMOTION_EVENT_RADAR_MAX_TARGETS];
     } radar;
     struct {
       bool success;
