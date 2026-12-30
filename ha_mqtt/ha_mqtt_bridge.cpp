@@ -745,12 +745,16 @@ bool publish_state(ha_mqtt_comp_t comp, EntityBase *entity)
 #ifdef USE_SENSOR
     case HA_MQTT_COMP_SENSOR: {
         auto *s = static_cast<sensor::Sensor *>(entity);
-        if (!s->has_state() || std::isnan(s->state)) {
+        if (!s->has_state()) {
             return true;
         }
-        snprintf(stack, sizeof(stack), "%.*f",
-                 s->has_accuracy_decimals() ? s->get_accuracy_decimals() : 1, s->state);
-        payload = stack;
+        if (std::isnan(s->state)) {
+            payload = "None";
+        } else {
+            snprintf(stack, sizeof(stack), "%.*f",
+                     s->has_accuracy_decimals() ? s->get_accuracy_decimals() : 1, s->state);
+            payload = stack;
+        }
         break;
     }
 #endif

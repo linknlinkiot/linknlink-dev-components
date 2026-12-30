@@ -11,12 +11,15 @@
 #include "esphome/components/api/proto.h"
 #include "esphome/components/api/subscribe_state.h"
 #include "esphome/components/api/user_services.h"
+#ifdef USE_ESP32_BLE
 #include "esphome/components/bluetooth_connection/bluetooth_connection.h"
 #include "esphome/components/bluetooth_proxy/bluetooth_proxy.h"
+#endif
 #include "esphome/components/captive_portal/captive_index.h"
 #include "esphome/components/captive_portal/captive_portal.h"
 #include "esphome/components/esp32/gpio.h"
 #include "esphome/components/esp32/preferences.h"
+#ifdef USE_ESP32_BLE
 #include "esphome/components/esp32_ble/ble.h"
 #include "esphome/components/esp32_ble/ble_advertising.h"
 #include "esphome/components/esp32_ble/ble_event.h"
@@ -32,11 +35,14 @@
 #include "esphome/components/esp32_ble_server/ble_server.h"
 #include "esphome/components/esp32_ble_server/ble_server_automations.h"
 #include "esphome/components/esp32_ble_server/ble_service.h"
+#endif
 #include "esphome/components/improv_base/improv_base.h"
+#ifdef USE_ESP32_BLE
 #include "esphome/components/improv_ble/automation.h"
 #include "esphome/components/improv_ble/improv_ble_component.h"
 #include "esphome/components/esp32_ble_tracker/automation.h"
 #include "esphome/components/esp32_ble_tracker/esp32_ble_tracker.h"
+#endif
 #include "esphome/components/esphome/ota/ota_esphome.h"
 #include "esphome/components/json/json_util.h"
 #include "esphome/components/logger/logger.h"

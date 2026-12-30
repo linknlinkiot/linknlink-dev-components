@@ -18,6 +18,22 @@ list(FILTER ESPHOME_SRCS EXCLUDE REGEX ".*/esphome/components/audio/audio_decode
 list(FILTER ESPHOME_SRCS EXCLUDE REGEX ".*/esphome/components/audio/audio_reader\\.cpp$")
 list(FILTER ESPHOME_SRCS EXCLUDE REGEX ".*/esphome/components/audio/audio_resampler\\.cpp$")
 
+if(NOT CONFIG_BT_ENABLED)
+    list(FILTER ESPHOME_SRCS EXCLUDE REGEX ".*/esphome/components/ble_device_base/.*")
+    list(FILTER ESPHOME_SRCS EXCLUDE REGEX ".*/esphome/components/bluetooth_connection/.*")
+    list(FILTER ESPHOME_SRCS EXCLUDE REGEX ".*/esphome/components/bluetooth_proxy/.*")
+    list(FILTER ESPHOME_SRCS EXCLUDE REGEX ".*/esphome/components/esp32_ble/.*")
+    list(FILTER ESPHOME_SRCS EXCLUDE REGEX ".*/esphome/components/esp32_ble_client/.*")
+    list(FILTER ESPHOME_SRCS EXCLUDE REGEX ".*/esphome/components/esp32_ble_server/.*")
+    list(FILTER ESPHOME_SRCS EXCLUDE REGEX ".*/esphome/components/esp32_ble_tracker/.*")
+    list(FILTER ESPHOME_SRCS EXCLUDE REGEX ".*/esphome/components/improv_ble/.*")
+endif()
+
+set(ESPHOME_BT_REQUIRES)
+if(CONFIG_BT_ENABLED)
+    list(APPEND ESPHOME_BT_REQUIRES bt)
+endif()
+
 # 导出头文件目录：完整保留原工程 libsodium / noise-c / Improv 的多级包含路径
 set(ESPHOME_INCLUDE_DIRS
     "."
@@ -59,7 +75,7 @@ idf_component_register(
         app_update
         esp_partition
         nvs_flash
-        bt
+        ${ESPHOME_BT_REQUIRES}
         lwip
         mbedtls
         esp_hal_security
